@@ -74,27 +74,19 @@ from PIL import Image, ImageDraw, ImageFont
 # Default image configuration (wallpaper baseline)
 BASE_IMAGE_WIDTH = 1920
 BASE_IMAGE_HEIGHT = 1080
-BACKGROUND_COLOR = (0, 0, 0, 255)  # Black background with alpha
-TEXT_COLOR = (255, 255, 255)  # White text
-COMPOUND_BOX_COLOR = (20, 20, 20, 255)  # Slightly lighter black for subtle contrast
-COMPOUND_TEXT_COLOR = (255, 255, 255)  # White text for compounds
-COMPOUND_READING_COLOR = (
-    255,
-    165,
-    0,
-)  # Orange color for hiragana readings in compounds
-ACCENT_COLOR = (80, 200, 255)  # Bright blue
-PITCH_ACCENT_COLOR = COMPOUND_READING_COLOR  # Match pitch contour to reading
-HIGHLIGHT_COLOR = (80, 200, 255)  # Bright blue for target kanji in compounds
-KANJI_COLOR = (255, 255, 255)  # White for main kanji
-STROKE_ORDER_COLOR = (128, 128, 128)  # Gray for stroke order info
-READING_SECONDARY_COLOR = (160, 160, 160)  # Gray for okurigana in reading pills
-READING_BG_COLOR = (45, 45, 45, 255)  # Subtle background for readings
-KUN_LABEL_COLOR = ACCENT_COLOR  # Blue for kun'yomi label
-ON_LABEL_COLOR = KUN_LABEL_COLOR  # Same blue as kun'yomi label
-COMPOUND_ROW_TINT_COLOR = (30, 30, 30)  # Subtle alternating tint for compound rows
+BACKGROUND_COLOR = (0, 0, 0, 255)
+TEXT_COLOR = (255, 255, 255)
+KANJI_COLOR = (255, 255, 255)
+ACCENT_COLOR = (80, 200, 255)  # blue: labels + the studied kanji inside words
+READING_COLOR = (255, 165, 0)  # orange: every reading
+MUTED_COLOR = (150, 150, 150)  # gray: secondary info
+PILL_COLOR = (40, 40, 40, 255)
 
-MAX_KUN_READINGS = 8  # Cap kun'yomi pills to avoid multi-line overflow
+MAX_KUN_READINGS = 4  # keep the card glanceable
+MAX_COMPOUNDS = 3
+
+# Resolve data/output paths against the script so it works from any cwd.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 class KanjiImageGenerator:
@@ -112,9 +104,8 @@ class KanjiImageGenerator:
             self.image_height / float(BASE_IMAGE_HEIGHT),
         )
         self.font_large = None
-        self.font_medium = None
         self.font_meaning = None
-        self.font_small = None
+        self.font_compound = None
         self._load_fonts()
 
     def _s(self, px, minimum=1):
@@ -141,13 +132,11 @@ class KanjiImageGenerator:
 
             fonts = {}
             font_sizes = {
-                "font_large": ("Main kanji", 300, 40),
-                "font_meaning": ("Meaning (prominent)", 52, 18),
-                "font_medium": ("Readings / badge", 42, 15),
-                "font_reading": ("Reading pills", 42, 15),
-                "font_small": ("Compounds", 42, 15),
-                "font_label": ("ON/KUN section labels", 30, 11),
-                "font_jis": ("JIS code", 16, 9),
+                "font_large": ("Main kanji", 400, 40),
+                "font_meaning": ("Meaning", 68, 18),
+                "font_reading": ("Reading pills", 54, 15),
+                "font_compound": ("Compounds / sentence", 50, 15),
+                "font_label": ("Labels / small text", 30, 11),
             }
 
             success = True
@@ -172,13 +161,14 @@ class KanjiImageGenerator:
             "Using default font. Japanese characters may not display correctly."
         )
         try:
-            self.font_large = ImageFont.load_default()
-            self.font_meaning = ImageFont.load_default()
-            self.font_medium = ImageFont.load_default()
-            self.font_reading = ImageFont.load_default()
-            self.font_small = ImageFont.load_default()
-            self.font_label = ImageFont.load_default()
-            self.font_jis = ImageFont.load_default()
+            for name in (
+                "font_large",
+                "font_meaning",
+                "font_reading",
+                "font_compound",
+                "font_label",
+            ):
+                setattr(self, name, ImageFont.load_default())
         except Exception as e:
             logger.error(f"Could not load any font: {e}")
 
@@ -315,588 +305,196 @@ class KanjiImageGenerator:
             if bbox[2] - bbox[0] <= max_width:
                 return truncated
 
-        # If still too long or no commas, hard truncate with ellipsis
-        current_text = parts[0] if parts else text
-        while len(current_text) > 0:
-            test_text = current_text + "..."
-            bbox = draw.textbbox((0, 0), test_text, font=font)
+        # Still too long: cut at a word boundary (or per character for
+        # Japanese text, which has no spaces) and add an ellipsis.
+        first = parts[0] if parts else text
+        units = first.split(" ") if " " in first else list(first)
+        joiner = " " if " " in first else ""
+        while units:
+            cand = joiner.join(units) + "…"
+            bbox = draw.textbbox((0, 0), cand, font=font)
             if bbox[2] - bbox[0] <= max_width:
-                return test_text
-            current_text = current_text[:-1]
-
+                return cand
+            units.pop()
+        # Even the first word does not fit: cut it per character.
+        chars = first
+        while chars:
+            cand = chars + "…"
+            bbox = draw.textbbox((0, 0), cand, font=font)
+            if bbox[2] - bbox[0] <= max_width:
+                return cand
+            chars = chars[:-1]
         return ""
 
-    def _estimate_content_height(self, kanji_data):
-        """Estimate the taller of the two columns to use for vertical centering."""
-        line_h = self._s(55)
-        label_h = self._s(36)
-        vertical_spacing = self._s(20)
+    def _text_w(self, draw, text, font):
+        b = draw.textbbox((0, 0), text, font=font)
+        return b[2] - b[0]
 
-        # Left column: kanji glyph + optional radicals + optional confusables
-        left_h = self._s(320)  # main kanji glyph
-        if kanji_data.get("radicals"):
-            left_h += vertical_spacing + label_h + line_h
-        if kanji_data.get("confusables"):
-            left_h += vertical_spacing + label_h + line_h
+    def _render(self, draw, d, top):
+        """Draw the whole card with its top edge at `top`; return the bottom y.
 
-        # Right column: meaning + readings + compounds + sentence
-        right_h = self._s(62) + vertical_spacing  # meaning line
-
-        if kanji_data.get("katakana_readings"):
-            right_h += label_h + line_h + vertical_spacing
-
-        if kanji_data.get("hiragana_readings"):
-            right_h += label_h
-            n_kun = len(kanji_data["hiragana_readings"])
-            rows = math.ceil(n_kun / 6)
-            right_h += rows * line_h + vertical_spacing
-
-        n_cmp = len(kanji_data.get("compounds", []))
-        if n_cmp:
-            box_padding = self._s(15)
-            compound_line_h = self._s(64)
-            right_h += vertical_spacing + box_padding * 2 + n_cmp * compound_line_h
-
-        if kanji_data.get("sentence"):
-            right_h += vertical_spacing + label_h + line_h  # label + sentence
-            if kanji_data.get("translation"):
-                right_h += self._s(36) + vertical_spacing
-
-        return max(left_h, right_h)
-
-    def create_kanji_image(
-        self, kanji_data: dict, output_path: str, jlpt_level: Optional[str] = None
-    ) -> bool:
+        Called twice: once on a scratch canvas to measure the height (so the
+        card can be vertically centred), then for real.
         """
-        Create a kanji wallpaper image with the specified layout.
+        kanji = d["kanji"]
+        W = self.image_width
+        left_x = self._s(100)
+        right_x = self._s(620)
+        right_w = W - right_x - self._s(80)
+        gap = self._s(26)
 
-        Args:
-            kanji_data (dict): Parsed kanji data
-            output_path (str): Path to save the image
-            jlpt_level (str): JLPT level string e.g. "N5" for badge display
-        """
+        # --- Left: the big kanji, then small gray radicals / confusables ---
+        kb = draw.textbbox((0, 0), kanji, font=self.font_large)
+        glyph_h = kb[3] - kb[1]
+        # Offset so the visible glyph (not the font box) starts at `top`.
+        draw.text((left_x - kb[0], top - kb[1]), kanji, font=self.font_large, fill=KANJI_COLOR)
+        left_y = top + glyph_h + self._s(30)
+        for label, items in (("部首", d["radicals"]), ("混同", d["confusables"])):
+            if items:
+                text = self._truncate_text(
+                    label + "  " + " ".join(items),
+                    self.font_label,
+                    right_x - left_x - self._s(40),
+                    draw,
+                )
+                draw.text(
+                    (left_x, left_y),
+                    text,
+                    font=self.font_label,
+                    fill=MUTED_COLOR,
+                )
+                left_y += self._s(44)
+
+        # --- Right: meaning ---
+        y = top
+        senses = [s.strip() for s in d["meaning"].split(",") if s.strip()][:3]
+        meaning = self._truncate_text(", ".join(senses), self.font_meaning, right_w, draw)
+        draw.text((right_x, y), meaning, font=self.font_meaning, fill=TEXT_COLOR)
+        y += self._s(125)
+
+        # --- Readings: on'yomi / kun'yomi as pills ---
+        def readings_row(readings, marker, y):
+            pad_x, pad_y = self._s(12), self._s(6)
+            x = right_x
+            draw.text((x, y + self._s(8)), marker, font=self.font_label, fill=ACCENT_COLOR)
+            x += self._s(52)
+            line_start = x
+            row_h = self._s(92)
+            for r in readings:
+                head, _, tail = r.replace("・", ".").partition(".")
+                w_head = self._text_w(draw, head, self.font_reading)
+                w_tail = self._text_w(draw, tail, self.font_reading) if tail else 0
+                w = w_head + w_tail
+                if x + w + 2 * pad_x > W - self._s(80) and x != line_start:
+                    x = line_start
+                    y += row_h
+                draw.rounded_rectangle(
+                    (x - pad_x, y - pad_y, x + w + pad_x, y + self._s(62) + pad_y),
+                    radius=self._s(12),
+                    fill=PILL_COLOR,
+                )
+                draw.text((x, y), head, font=self.font_reading, fill=READING_COLOR)
+                if tail:
+                    draw.text((x + w_head, y), tail, font=self.font_reading, fill=MUTED_COLOR)
+                x += w + 2 * pad_x + self._s(18)
+            return y + row_h
+
+        if d["katakana_readings"]:
+            y = readings_row(d["katakana_readings"], "音", y)
+        if d["hiragana_readings"]:
+            y = readings_row(d["hiragana_readings"], "訓", y)
+        y += gap
+
+        # --- Compounds: a few, with the studied kanji highlighted ---
+        row_h = self._s(84)
+        for c in d["compounds"][:MAX_COMPOUNDS]:
+            x = right_x
+            for ch in c["kanji"]:
+                draw.text(
+                    (x, y),
+                    ch,
+                    font=self.font_compound,
+                    fill=ACCENT_COLOR if ch == kanji else TEXT_COLOR,
+                )
+                x += self._text_w(draw, ch, self.font_compound)
+            x += self._s(22)
+
+            morae = split_into_morae(c["reading"])
+            pos, mx = [], x
+            for m in morae:
+                mw = self._text_w(draw, m, self.font_compound)
+                pos.append((mx, mw))
+                mx += mw
+            draw.text((x, y), c["reading"], font=self.font_compound, fill=READING_COLOR)
+            x = mx
+
+            accents = [v.strip() for v in (c.get("pitch_accent") or "").split(",")]
+            accents = [v for v in accents if v.isdecimal()]
+            if accents and morae:
+                self._draw_pitch_line(
+                    draw, pos, pitch_pattern(len(morae), int(accents[0])), y
+                )
+                if self.show_pitch_accent:
+                    tag = "·" + ",".join(accents)
+                    draw.text((x, y), tag, font=self.font_compound, fill=READING_COLOR)
+                    x += self._text_w(draw, tag, self.font_compound)
+
+            x += self._s(30)
+            gloss = self._truncate_text(
+                c["meaning"], self.font_compound, W - self._s(80) - x, draw
+            )
+            draw.text((x, y), gloss, font=self.font_compound, fill=MUTED_COLOR)
+            y += row_h
+        y += gap
+
+        # --- Example sentence (the "translation" column is the same sentence
+        # with furigana, so it is shown as a reading line, not a translation) ---
+        if d["sentence"]:
+            s = self._truncate_text(d["sentence"], self.font_compound, right_w, draw)
+            draw.text((right_x, y), s, font=self.font_compound, fill=TEXT_COLOR)
+            y += self._s(66)
+            if d["translation"]:
+                t = self._truncate_text(d["translation"], self.font_label, right_w, draw)
+                draw.text((right_x, y), t, font=self.font_label, fill=MUTED_COLOR)
+                y += self._s(44)
+
+        return max(y, left_y)
+
+    def _draw_pitch_line(self, draw, mora_positions, is_high, y):
+        """Thin solid pitch contour: high morae above the text, low below."""
+        ref = draw.textbbox((0, 0), "あ", font=self.font_compound)
+        high_y = y + ref[1] - self._s(2)
+        low_y = y + ref[3] + self._s(2)
+        lw = max(1, self._s(2))
+        n = len(mora_positions)
+        i = 0
+        while i < n:
+            j = i + 1
+            while j < n and is_high[j] == is_high[i]:
+                j += 1
+            x0 = mora_positions[i][0]
+            x1 = mora_positions[j - 1][0] + mora_positions[j - 1][1]
+            ly = high_y if is_high[i] else low_y
+            draw.line([(x0, ly), (x1, ly)], fill=READING_COLOR, width=lw)
+            if j < n:
+                ny = high_y if is_high[j] else low_y
+                draw.line([(x1, ly), (x1, ny)], fill=READING_COLOR, width=lw)
+            i = j
+
+    def create_kanji_image(self, kanji_data: dict, output_path: str) -> bool:
+        """Create one kanji wallpaper image and save it to output_path."""
         if not kanji_data or not kanji_data.get("kanji"):
             logger.warning(f"Invalid kanji data for {output_path}")
             return False
 
-        # Create image
-        image = Image.new(
-            "RGBA", (self.image_width, self.image_height), BACKGROUND_COLOR
-        )
-        draw = ImageDraw.Draw(image)
+        size = (self.image_width, self.image_height)
+        # Measure on a scratch canvas, then centre the card vertically.
+        height = self._render(ImageDraw.Draw(Image.new("RGB", size)), kanji_data, 0)
+        top = max(self._s(40), (self.image_height - height) // 2)
 
-        kanji = kanji_data["kanji"]
+        image = Image.new("RGBA", size, BACKGROUND_COLOR)
+        self._render(ImageDraw.Draw(image), kanji_data, top)
 
-        # --- Vertical centering ---
-        x_margin = self._s(80)
-        vertical_spacing = self._s(20)
-        content_height = self._estimate_content_height(kanji_data)
-        y_margin = max(self._s(40), (self.image_height - content_height) // 2)
-
-        # Left alignment for all text elements
-        left_x = x_margin
-
-        # Draw the main Kanji character (large, left side) - vertically centered with content
-        kanji_y = y_margin
-        draw.text((left_x, kanji_y), kanji, font=self.font_large, fill=KANJI_COLOR)
-        kanji_bbox = draw.textbbox((left_x, kanji_y), kanji, font=self.font_large)
-        kanji_bottom = kanji_bbox[3]
-
-        # Calculate position for right column (next to kanji with some spacing)
-        right_x = left_x + self._s(350)
-        right_y = y_margin
-
-        # --- Left column: radicals and confusables below the main kanji ---
-        left_y = kanji_bottom + vertical_spacing * 2
-
-        if kanji_data.get("radicals"):
-            draw.text(
-                (left_x, left_y),
-                "部首 (Radicals)",
-                font=self.font_label,
-                fill=KUN_LABEL_COLOR,
-            )
-            lbl_bbox = draw.textbbox((0, 0), "部首 (Radicals)", font=self.font_label)
-            left_y += (lbl_bbox[3] - lbl_bbox[1]) + self._s(4)
-            rad_x = left_x
-            max_left_x = right_x - self._s(10)
-            for rad in kanji_data["radicals"]:
-                b = draw.textbbox((0, 0), rad, font=self.font_small)
-                char_w = b[2] - b[0]
-                if rad_x + char_w > max_left_x and rad_x != left_x:
-                    left_y += self._s(55)
-                    rad_x = left_x
-                draw.text(
-                    (rad_x, left_y), rad, font=self.font_small, fill=HIGHLIGHT_COLOR
-                )
-                rad_x += char_w + self._s(8)
-            left_y += self._s(55) + vertical_spacing
-
-        if kanji_data.get("confusables"):
-            draw.text(
-                (left_x, left_y),
-                "混同 (Confuse)",
-                font=self.font_label,
-                fill=(220, 80, 80),
-            )
-            lbl_bbox = draw.textbbox((0, 0), "混同 (Confuse)", font=self.font_label)
-            left_y += (lbl_bbox[3] - lbl_bbox[1]) + self._s(4)
-            conf_x = left_x
-            for conf in kanji_data["confusables"]:
-                draw.text(
-                    (conf_x, left_y),
-                    conf,
-                    font=self.font_small,
-                    fill=COMPOUND_READING_COLOR,
-                )
-                b = draw.textbbox((0, 0), conf, font=self.font_small)
-                conf_x += b[2] - b[0] + self._s(16)
-
-        # Draw JIS code (if available - requires enrichment step)
-        if kanji_data.get("jis_code") and kanji_data["jis_code"].strip():
-            jis_text = kanji_data["jis_code"]
-            bbox = draw.textbbox((0, 0), jis_text, font=self.font_jis)
-            jis_width = bbox[2] - bbox[0]
-            jis_x = self.image_width - x_margin - jis_width
-            draw.text((jis_x, right_y), jis_text, font=self.font_jis, fill=TEXT_COLOR)
-        elif "jis_code" in kanji_data:
-            logger.debug(f"No JIS code available for kanji: {kanji}")
-
-        # Draw meaning - prominent, white
-        max_meaning_width = self.image_width - right_x - x_margin
-        truncated_meaning = self._truncate_text(
-            kanji_data["meaning"], self.font_meaning, max_meaning_width, draw
-        )
-        draw.text(
-            (right_x, right_y),
-            truncated_meaning,
-            font=self.font_meaning,
-            fill=TEXT_COLOR,
-        )
-        right_y += self._s(62) + vertical_spacing
-
-        pill_padding_x = self._s(6)
-        pill_padding_y = self._s(4)
-        pill_gap = self._s(16)
-        max_reading_x = self.image_width - x_margin
-        reading_line_step = self._s(55)
-
-        def _draw_text_background(x, y, text_width, text_bbox, padding_x, padding_y):
-            """Draw a padded background behind text drawn at (x, y)."""
-            x0 = x - padding_x
-            y0 = y + text_bbox[1] - padding_y
-            x1 = x + text_width + padding_x
-            y1 = y + text_bbox[3] + padding_y
-            try:
-                draw.rounded_rectangle(
-                    (x0, y0, x1, y1), radius=self._s(10), fill=READING_BG_COLOR
-                )
-            except Exception:
-                draw.rectangle((x0, y0, x1, y1), fill=READING_BG_COLOR)
-
-        def _draw_readings(readings, y, marker=None, marker_color=TEXT_COLOR):
-            marker_gap = self._s(16)
-            current_x = right_x
-
-            if marker:
-                marker_bbox = draw.textbbox((0, 0), marker, font=self.font_label)
-                reading_bbox = draw.textbbox((0, 0), "あ", font=self.font_reading)
-                reading_center_y = y + (reading_bbox[1] + reading_bbox[3]) / 2.0
-                marker_y = int(
-                    round(
-                        reading_center_y
-                        - (marker_bbox[1] + marker_bbox[3]) / 2.0
-                    )
-                )
-                draw.text(
-                    (current_x, marker_y),
-                    marker,
-                    font=self.font_label,
-                    fill=marker_color,
-                )
-                current_x += (marker_bbox[2] - marker_bbox[0]) + marker_gap
-
-            line_start_x = current_x
-
-            for reading in readings:
-                # Determine pill dimensions up front for wrapping.
-                if "・" in reading or "." in reading:
-                    if "・" in reading:
-                        parts = reading.split("・", 1)
-                    else:
-                        parts = reading.split(".", 1)
-
-                    bbox_before = draw.textbbox(
-                        (0, 0), parts[0], font=self.font_reading
-                    )
-                    bbox_after = draw.textbbox((0, 0), parts[1], font=self.font_reading)
-                    width_before = bbox_before[2] - bbox_before[0]
-                    width_after = bbox_after[2] - bbox_after[0]
-
-                    combined_width = width_before + width_after
-                    pill_total_width = combined_width + (2 * pill_padding_x)
-
-                    if (
-                        current_x + pill_total_width > max_reading_x
-                        and current_x != line_start_x
-                    ):
-                        y += reading_line_step
-                        current_x = line_start_x
-
-                    combined_bbox = (
-                        0,
-                        min(bbox_before[1], bbox_after[1]),
-                        combined_width,
-                        max(bbox_before[3], bbox_after[3]),
-                    )
-                    _draw_text_background(
-                        current_x,
-                        y,
-                        combined_width,
-                        combined_bbox,
-                        pill_padding_x,
-                        pill_padding_y,
-                    )
-
-                    # Before dot: kanji reading; after dot: okurigana in gray.
-                    draw.text(
-                        (current_x, y),
-                        parts[0],
-                        font=self.font_reading,
-                        fill=COMPOUND_READING_COLOR,
-                    )
-                    draw.text(
-                        (current_x + width_before, y),
-                        parts[1],
-                        font=self.font_reading,
-                        fill=READING_SECONDARY_COLOR,
-                    )
-                    current_x += pill_total_width + pill_gap
-                else:
-                    bbox = draw.textbbox((0, 0), reading, font=self.font_reading)
-                    width = bbox[2] - bbox[0]
-                    pill_total_width = width + (2 * pill_padding_x)
-
-                    if (
-                        current_x + pill_total_width > max_reading_x
-                        and current_x != line_start_x
-                    ):
-                        y += reading_line_step
-                        current_x = line_start_x
-
-                    _draw_text_background(
-                        current_x,
-                        y,
-                        width,
-                        bbox,
-                        pill_padding_x,
-                        pill_padding_y,
-                    )
-                    draw.text(
-                        (current_x, y),
-                        reading,
-                        font=self.font_reading,
-                        fill=COMPOUND_READING_COLOR,
-                    )
-                    current_x += pill_total_width + pill_gap
-
-            return y + reading_line_step + vertical_spacing
-
-        def _draw_pitch_lines(mora_positions, is_high, y):
-            """Draw a 10ten-style binary pitch contour around the compound reading."""
-            if not mora_positions or len(mora_positions) != len(is_high):
-                return
-
-            def _draw_dotted_segment(x0, y0, x1, y1):
-                dot = self._s(4)
-                gap = self._s(3)
-                step = dot + gap
-
-                if x0 == x1:
-                    if y1 < y0:
-                        y0, y1 = y1, y0
-                    pos = y0
-                    while pos <= y1:
-                        end = min(pos + dot - 1, y1)
-                        draw.line(
-                            [(x0, pos), (x1, end)],
-                            fill=PITCH_ACCENT_COLOR,
-                            width=lw,
-                        )
-                        pos += step
-                    return
-
-                if y0 == y1:
-                    if x1 < x0:
-                        x0, x1 = x1, x0
-                    pos = x0
-                    while pos <= x1:
-                        end = min(pos + dot - 1, x1)
-                        draw.line(
-                            [(pos, y0), (end, y1)],
-                            fill=PITCH_ACCENT_COLOR,
-                            width=lw,
-                        )
-                        pos += step
-                    return
-
-                draw.line([(x0, y0), (x1, y1)], fill=PITCH_ACCENT_COLOR, width=lw)
-
-            # Use textbbox to find actual glyph extents relative to draw origin.
-            ref_bb = draw.textbbox((0, 0), "あ", font=self.font_small)
-            high_y = y + ref_bb[1] - self._s(4)
-            low_y = y + ref_bb[3] + self._s(2)
-            lw = max(1, self._s(2))
-
-            n = len(mora_positions)
-            i = 0
-            while i < n:
-                run_high = is_high[i]
-                j = i + 1
-                while j < n and is_high[j] == run_high:
-                    j += 1
-
-                x0 = mora_positions[i][0]
-                x1 = mora_positions[j - 1][0] + mora_positions[j - 1][1]
-                line_y = high_y if run_high else low_y
-                _draw_dotted_segment(x0, line_y, x1, line_y)
-
-                if j < n:
-                    next_y = high_y if is_high[j] else low_y
-                    _draw_dotted_segment(x1, line_y, x1, next_y)
-
-                i = j
-
-        # Draw on'yomi (katakana) with label
-        if kanji_data.get("katakana_readings"):
-            right_y = _draw_readings(
-                kanji_data["katakana_readings"],
-                right_y,
-                marker="音",
-                marker_color=ON_LABEL_COLOR,
-            )
-
-        # Draw kun'yomi (hiragana) with label
-        if kanji_data.get("hiragana_readings"):
-            right_y = _draw_readings(
-                kanji_data["hiragana_readings"],
-                right_y,
-                marker="訓",
-                marker_color=KUN_LABEL_COLOR,
-            )
-
-        # --- Compounds Box ---
-        box_padding = self._s(15)
-        line_spacing = self._s(64)  # a bit looser than other rows for scanability
-        box_x0 = right_x - box_padding
-        box_y0 = right_y + vertical_spacing
-
-        available_width = self.image_width - right_x - x_margin - self._s(20)
-        max_box_width = available_width - (box_padding * 2)
-
-        # Process compounds with truncation
-        processed_compounds = []
-        for compound in kanji_data["compounds"]:
-            kanji_bbox = draw.textbbox((0, 0), compound["kanji"], font=self.font_small)
-            kanji_width = kanji_bbox[2] - kanji_bbox[0]
-            reading_bbox = draw.textbbox(
-                (0, 0), compound["reading"], font=self.font_small
-            )
-            reading_width = reading_bbox[2] - reading_bbox[0]
-
-            accent_text = (
-                "·" + compound["pitch_accent"]
-                if (self.show_pitch_accent and compound.get("pitch_accent"))
-                else ""
-            )
-            accent_width = 0
-            if accent_text:
-                ab = draw.textbbox((0, 0), accent_text, font=self.font_small)
-                accent_width = ab[2] - ab[0]
-
-            extra_width = (
-                kanji_width
-                + self._s(8)
-                + self._s(12)
-                + reading_width
-                + accent_width
-                + self._s(24)
-            )
-            available_for_meaning = max_box_width - extra_width
-
-            truncated_meaning = self._truncate_text(
-                compound["meaning"], self.font_small, available_for_meaning, draw
-            )
-
-            processed_compounds.append(
-                {
-                    "kanji": compound["kanji"],
-                    "reading": compound["reading"],
-                    "pitch_accent": compound.get("pitch_accent"),
-                    "meaning": truncated_meaning,
-                }
-            )
-
-        # Calculate box height
-        if processed_compounds:
-            max_available_height = self.image_height - box_y0 - self._s(30)
-            ideal_content_height = len(processed_compounds) * line_spacing
-            actual_content_height = min(
-                ideal_content_height, max_available_height - (box_padding * 2)
-            )
-            box_height = actual_content_height + (box_padding * 2)
-            box_y1 = box_y0 + box_height
-        else:
-            box_y1 = box_y0 + (box_padding * 2) + 30
-
-        box_x1 = self.image_width - x_margin
-
-        draw.rectangle(
-            (box_x0, box_y0, box_x1, box_y1),
-            fill=COMPOUND_BOX_COLOR,
-            outline=TEXT_COLOR,
-            width=2,
-        )
-
-        # Draw compound text with colored components
-        if processed_compounds:
-            compound_y = box_y0 + box_padding
-            for idx, compound in enumerate(processed_compounds):
-                # Alternate a subtle tint behind every other row so each
-                # compound reads as its own chunk instead of one dense block.
-                if idx % 2 == 1:
-                    # Span the row's full slot (compound_y is already its top);
-                    # shrinking this without growing it clips descenders (g/y/p).
-                    row_y0 = max(box_y0 + 2, compound_y)
-                    row_y1 = min(box_y1 - 2, compound_y + line_spacing)
-                    draw.rectangle(
-                        (box_x0 + 2, row_y0, box_x1 - 2, row_y1),
-                        fill=COMPOUND_ROW_TINT_COLOR,
-                    )
-
-                current_x = right_x
-
-                # 1. Kanji part: white, except the kanji being studied, which is
-                # highlighted in the same blue as the main glyph so the learner
-                # can spot it inside the word at a glance.
-                for char in compound["kanji"]:
-                    char_color = (
-                        HIGHLIGHT_COLOR if char == kanji else COMPOUND_TEXT_COLOR
-                    )
-                    draw.text(
-                        (current_x, compound_y),
-                        char,
-                        font=self.font_small,
-                        fill=char_color,
-                    )
-                    char_bbox = draw.textbbox((0, 0), char, font=self.font_small)
-                    current_x += char_bbox[2] - char_bbox[0]
-                current_x += self._s(8)
-
-                # 2. Reading part
-                reading_text = compound["reading"]
-                current_x += self._s(4)
-
-                # Pre-compute mora positions for pitch-accent line drawing.
-                # Done here (before text is painted) so we know each mora's x offset.
-                _morae = split_into_morae(reading_text)
-                _mora_pos = []
-                _mx = current_x
-                for _m in _morae:
-                    _mb = draw.textbbox((0, 0), _m, font=self.font_small)
-                    _mw = _mb[2] - _mb[0]
-                    _mora_pos.append((_mx, _mw))
-                    _mx += _mw
-
-                draw.text(
-                    (current_x, compound_y),
-                    reading_text,
-                    font=self.font_small,
-                    fill=COMPOUND_READING_COLOR,
-                )
-                bbox = draw.textbbox((0, 0), reading_text, font=self.font_small)
-                current_x += bbox[2] - bbox[0]
-
-                # Draw pitch-accent overline + downstep above the reading (always on)
-                if compound.get("pitch_accent") and _morae:
-                    try:
-                        # Support multiple comma-separated pitch accents (use first valid)
-                        accent_values = [
-                            a.strip()
-                            for a in compound["pitch_accent"].split(",")
-                            if a.strip()
-                        ]
-                        _acc = None
-                        for val in accent_values:
-                            try:
-                                _acc = int(val)
-                                break
-                            except ValueError:
-                                continue
-
-                        if _acc is not None:
-                            _draw_pitch_lines(
-                                _mora_pos,
-                                pitch_pattern(len(_morae), _acc),
-                                compound_y,
-                            )
-                    except (ValueError, IndexError) as e:
-                        logger.debug(
-                            f"Could not parse pitch accent for {compound['kanji']}: {e}"
-                        )
-
-                # Pitch accent number symbol (·N) — opt-in via --pitch-accent
-                if self.show_pitch_accent and compound.get("pitch_accent"):
-                    accent_text = "·" + compound["pitch_accent"]
-                    draw.text(
-                        (current_x, compound_y),
-                        accent_text,
-                        font=self.font_small,
-                        fill=PITCH_ACCENT_COLOR,
-                    )
-                    bbox = draw.textbbox((0, 0), accent_text, font=self.font_small)
-                    current_x += bbox[2] - bbox[0]
-
-                current_x += self._s(24)
-
-                # 3. Meaning in white
-                draw.text(
-                    (current_x, compound_y),
-                    compound["meaning"],
-                    font=self.font_small,
-                    fill=COMPOUND_TEXT_COLOR,
-                )
-
-                compound_y += line_spacing
-                if compound_y > box_y1 - box_padding:
-                    break
-
-        def _draw_section_label(text, y, color):
-            draw.text((right_x, y), text, font=self.font_label, fill=color)
-            lbl_bbox = draw.textbbox((0, 0), text, font=self.font_label)
-            return y + (lbl_bbox[3] - lbl_bbox[1]) + self._s(4)
-
-        # --- Bottom of right column: example sentence ---
-        if kanji_data.get("sentence"):
-            right_y = box_y1 + vertical_spacing * 2
-            right_y = _draw_section_label("例文 (Example)", right_y, KUN_LABEL_COLOR)
-            sentence_text = kanji_data["sentence"]
-            draw.text(
-                (right_x, right_y), sentence_text, font=self.font_small, fill=TEXT_COLOR
-            )
-            right_y += self._s(50)
-            if kanji_data.get("translation"):
-                trans = self._truncate_text(
-                    kanji_data["translation"],
-                    self.font_label,
-                    self.image_width - right_x - x_margin,
-                    draw,
-                )
-                draw.text(
-                    (right_x, right_y), trans, font=self.font_label, fill=ACCENT_COLOR
-                )
-
-        # Save the image
         try:
             image.save(output_path, "PNG")
             logger.info(f"✓ Created: {output_path}")
@@ -991,7 +589,7 @@ def main():
         "--pitch-accent",
         action="store_true",
         default=False,
-        help="Draw pitch-accent overlines above compound readings (disabled by default).",
+        help="Also print the pitch-accent number (·N) after compound readings. The pitch contour line is always drawn.",
     )
 
     args = parser.parse_args()
@@ -1003,11 +601,11 @@ def main():
         input_files = [args.csv]
     else:
         input_files = [
-            "vendor/kanji-data/kanji/kanji_n1.csv",
-            "vendor/kanji-data/kanji/kanji_n2.csv",
-            "vendor/kanji-data/kanji/kanji_n3.csv",
-            "vendor/kanji-data/kanji/kanji_n4.csv",
-            "vendor/kanji-data/kanji/kanji_n5.csv",
+            os.path.join(BASE_DIR, "vendor/kanji-data/kanji/kanji_n1.csv"),
+            os.path.join(BASE_DIR, "vendor/kanji-data/kanji/kanji_n2.csv"),
+            os.path.join(BASE_DIR, "vendor/kanji-data/kanji/kanji_n3.csv"),
+            os.path.join(BASE_DIR, "vendor/kanji-data/kanji/kanji_n4.csv"),
+            os.path.join(BASE_DIR, "vendor/kanji-data/kanji/kanji_n5.csv"),
         ]
 
     if args.screen:
@@ -1063,10 +661,12 @@ def main():
         else:
             suffix = input_basename.upper()
 
-        # Extract JLPT level for badge (e.g. "N5" from "N5" suffix)
-        jlpt_level = suffix if re.match(r"^N\d$", suffix) else None
-
         output_dir = "JLPT-{}".format(suffix)
+        # Never write through a symlinked output directory (it could point
+        # at files elsewhere that this process is able to overwrite).
+        if os.path.islink(output_dir):
+            logger.error(f"Refusing to write to symlinked directory: {output_dir}")
+            continue
         os.makedirs(output_dir, exist_ok=True)
 
         successful = 0
@@ -1077,9 +677,12 @@ def main():
             filename = "JLPT_{}_{:05d}.png".format(suffix, file_number)
             output_path = os.path.join(output_dir, filename)
 
-            if generator.create_kanji_image(
-                kanji_data, output_path, jlpt_level=jlpt_level
-            ):
+            if os.path.islink(output_path):
+                failed += 1
+                logger.error(f"Refusing to overwrite symlink: {output_path}")
+                continue
+
+            if generator.create_kanji_image(kanji_data, output_path):
                 successful += 1
             else:
                 failed += 1
