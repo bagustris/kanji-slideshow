@@ -429,7 +429,7 @@ class KanjiImageGenerator:
             x = mx
 
             accents = [v.strip() for v in (c.get("pitch_accent") or "").split(",")]
-            accents = [v for v in accents if v.isdigit()]
+            accents = [v for v in accents if v.isdecimal()]
             if accents and morae:
                 self._draw_pitch_line(
                     draw, pos, pitch_pattern(len(morae), int(accents[0])), y
