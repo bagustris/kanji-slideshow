@@ -662,6 +662,11 @@ def main():
             suffix = input_basename.upper()
 
         output_dir = "JLPT-{}".format(suffix)
+        # Never write through a symlinked output directory (it could point
+        # at files elsewhere that this process is able to overwrite).
+        if os.path.islink(output_dir):
+            logger.error(f"Refusing to write to symlinked directory: {output_dir}")
+            continue
         os.makedirs(output_dir, exist_ok=True)
 
         successful = 0
@@ -671,6 +676,11 @@ def main():
             file_number = i + 1
             filename = "JLPT_{}_{:05d}.png".format(suffix, file_number)
             output_path = os.path.join(output_dir, filename)
+
+            if os.path.islink(output_path):
+                failed += 1
+                logger.error(f"Refusing to overwrite symlink: {output_path}")
+                continue
 
             if generator.create_kanji_image(kanji_data, output_path):
                 successful += 1
