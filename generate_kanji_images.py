@@ -316,6 +316,14 @@ class KanjiImageGenerator:
             if bbox[2] - bbox[0] <= max_width:
                 return cand
             units.pop()
+        # Even the first word does not fit: cut it per character.
+        chars = first
+        while chars:
+            cand = chars + "…"
+            bbox = draw.textbbox((0, 0), cand, font=font)
+            if bbox[2] - bbox[0] <= max_width:
+                return cand
+            chars = chars[:-1]
         return ""
 
     def _text_w(self, draw, text, font):
@@ -343,9 +351,15 @@ class KanjiImageGenerator:
         left_y = top + glyph_h + self._s(30)
         for label, items in (("部首", d["radicals"]), ("混同", d["confusables"])):
             if items:
+                text = self._truncate_text(
+                    label + "  " + " ".join(items),
+                    self.font_label,
+                    right_x - left_x - self._s(40),
+                    draw,
+                )
                 draw.text(
                     (left_x, left_y),
-                    label + "  " + " ".join(items),
+                    text,
                     font=self.font_label,
                     fill=MUTED_COLOR,
                 )
@@ -414,15 +428,14 @@ class KanjiImageGenerator:
             draw.text((x, y), c["reading"], font=self.font_compound, fill=READING_COLOR)
             x = mx
 
-            accent = None
-            for v in (c.get("pitch_accent") or "").split(","):
-                if v.strip().isdigit():
-                    accent = int(v)
-                    break
-            if accent is not None and morae:
-                self._draw_pitch_line(draw, pos, pitch_pattern(len(morae), accent), y)
+            accents = [v.strip() for v in (c.get("pitch_accent") or "").split(",")]
+            accents = [v for v in accents if v.isdigit()]
+            if accents and morae:
+                self._draw_pitch_line(
+                    draw, pos, pitch_pattern(len(morae), int(accents[0])), y
+                )
                 if self.show_pitch_accent:
-                    tag = "·" + str(accent)
+                    tag = "·" + ",".join(accents)
                     draw.text((x, y), tag, font=self.font_compound, fill=READING_COLOR)
                     x += self._text_w(draw, tag, self.font_compound)
 
