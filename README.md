@@ -30,6 +30,8 @@ If run without CSV file, it will generate images for all JLPT levels (N5 to N2):
 ```bash
 python3 generate_kanji_images.py
 ```
+Optional flags: `--sentence` adds the example sentence (hidden by default) and `--pitch-accent` adds the pitch-accent number (·N) after compound readings.
+
 # Use as a slideshow
 Use Shotwell to set a wallpaper slideshow. Information is given [here](https://bagustris.blogspot.com/2020/12/belajar-kanji-otomatis-lewat-wallpaper.html) (In Indonesian language, right click translate to English).
 

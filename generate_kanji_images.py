@@ -80,6 +80,9 @@ KANJI_COLOR = (255, 255, 255)
 ACCENT_COLOR = (80, 200, 255)  # blue: labels + the studied kanji inside words
 READING_COLOR = (255, 165, 0)  # orange: every reading
 MUTED_COLOR = (150, 150, 150)  # gray: secondary info
+RADICAL_COLOR = (110, 210, 140)  # green: kanji structure (radicals)
+CONFUSABLE_COLOR = (235, 100, 100)  # red: similar-looking kanji
+BOX_FILL_COLOR = (20, 20, 20)
 PILL_COLOR = (40, 40, 40, 255)
 
 MAX_KUN_READINGS = 4  # keep the card glanceable
@@ -95,10 +98,12 @@ class KanjiImageGenerator:
         image_width=BASE_IMAGE_WIDTH,
         image_height=BASE_IMAGE_HEIGHT,
         show_pitch_accent=False,
+        show_sentence=False,
     ):
         self.image_width = int(image_width)
         self.image_height = int(image_height)
         self.show_pitch_accent = show_pitch_accent
+        self.show_sentence = show_sentence
         self.scale = min(
             self.image_width / float(BASE_IMAGE_WIDTH),
             self.image_height / float(BASE_IMAGE_HEIGHT),
@@ -284,9 +289,9 @@ class KanjiImageGenerator:
 
         return value.strip()
 
-    def _truncate_text(self, text, font, max_width, draw):
+    def _truncate_text(self, text, font, max_width, draw, strip_parens=False):
         """Truncate text to fit max_width by removing comma-separated segments or using ellipsis."""
-        if not text:
+        if not text or max_width <= 0:
             return ""
 
         # Initial check
@@ -295,7 +300,26 @@ class KanjiImageGenerator:
             return text
 
         # Try removing segments separated by commas
-        parts = [p.strip() for p in text.split(",")]
+        # Glosses only: drop parenthetical asides first, e.g.
+        # "(making) concentrated attack (on)" -> "concentrated attack".
+        if strip_parens:
+            bare = re.sub(r"\s*\([^()]*\)", "", text).strip()
+            if bare and bare != text:
+                bbox = draw.textbbox((0, 0), bare, font=font)
+                if bbox[2] - bbox[0] <= max_width:
+                    return bare
+                text = bare
+
+        # Split on commas that are not inside parentheses (depth-aware).
+        parts, depth, cur = [], 0, ""
+        for ch in text:
+            depth += (ch == "(") - (ch == ")" and depth > 0)
+            if ch == "," and depth == 0:
+                parts.append(cur.strip())
+                cur = ""
+            else:
+                cur += ch
+        parts = [p for p in parts + [cur.strip()] if p]
         while len(parts) > 1:
             parts.pop()
             truncated = ", ".join(parts)
@@ -349,7 +373,10 @@ class KanjiImageGenerator:
         # Offset so the visible glyph (not the font box) starts at `top`.
         draw.text((left_x - kb[0], top - kb[1]), kanji, font=self.font_large, fill=KANJI_COLOR)
         left_y = top + glyph_h + self._s(30)
-        for label, items in (("部首", d["radicals"]), ("混同", d["confusables"])):
+        for label, items, color in (
+            ("部首", d["radicals"], RADICAL_COLOR),
+            ("混同", d["confusables"], CONFUSABLE_COLOR),
+        ):
             if items:
                 text = self._truncate_text(
                     label + "  " + " ".join(items),
@@ -361,7 +388,7 @@ class KanjiImageGenerator:
                     (left_x, left_y),
                     text,
                     font=self.font_label,
-                    fill=MUTED_COLOR,
+                    fill=color,
                 )
                 left_y += self._s(44)
 
@@ -407,7 +434,23 @@ class KanjiImageGenerator:
 
         # --- Compounds: a few, with the studied kanji highlighted ---
         row_h = self._s(84)
-        for c in d["compounds"][:MAX_COMPOUNDS]:
+        compounds = d["compounds"][:MAX_COMPOUNDS]
+        box_pad = self._s(18)
+        box_x1 = W - self._s(80)
+        if compounds:
+            draw.rectangle(
+                (
+                    right_x - box_pad,
+                    y - box_pad // 2 - self._s(8),
+                    box_x1,
+                    y + len(compounds) * row_h + box_pad // 2,
+                ),
+                fill=BOX_FILL_COLOR,
+                outline=TEXT_COLOR,
+                width=max(1, self._s(2)),
+            )
+            y += box_pad // 2 + self._s(4)
+        for c in compounds:
             x = right_x
             for ch in c["kanji"]:
                 draw.text(
@@ -441,15 +484,18 @@ class KanjiImageGenerator:
 
             x += self._s(30)
             gloss = self._truncate_text(
-                c["meaning"], self.font_compound, W - self._s(80) - x, draw
+                c["meaning"], self.font_compound, box_x1 - box_pad - x, draw,
+                strip_parens=True,
             )
             draw.text((x, y), gloss, font=self.font_compound, fill=MUTED_COLOR)
             y += row_h
+        if compounds:
+            y += box_pad // 2
         y += gap
 
         # --- Example sentence (the "translation" column is the same sentence
         # with furigana, so it is shown as a reading line, not a translation) ---
-        if d["sentence"]:
+        if self.show_sentence and d["sentence"]:
             s = self._truncate_text(d["sentence"], self.font_compound, right_w, draw)
             draw.text((right_x, y), s, font=self.font_compound, fill=TEXT_COLOR)
             y += self._s(66)
@@ -592,6 +638,12 @@ def main():
         help="Also print the pitch-accent number (·N) after compound readings. The pitch contour line is always drawn.",
     )
 
+    parser.add_argument(
+        "--sentence",
+        action="store_true",
+        help="Also show the example sentence (hidden by default).",
+    )
+
     args = parser.parse_args()
 
     if args.width <= 0 or args.height <= 0:
@@ -622,6 +674,7 @@ def main():
         image_width=args.width,
         image_height=args.height,
         show_pitch_accent=args.pitch_accent,
+        show_sentence=args.sentence,
     )
 
     for input_file in input_files:
