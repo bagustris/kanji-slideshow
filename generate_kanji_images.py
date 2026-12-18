@@ -450,9 +450,15 @@ class KanjiImageGenerator:
                 width=max(1, self._s(2)),
             )
             y += box_pad // 2 + self._s(4)
+        inner_w = box_x1 - box_pad - right_x
         for c in compounds:
             x = right_x
-            for ch in c["kanji"]:
+            # Keep the word and its reading inside the box (narrow canvases,
+            # very long entries); the gloss gets whatever width is left.
+            word = self._truncate_text(
+                c["kanji"], self.font_compound, inner_w // 2, draw
+            )
+            for ch in word:
                 draw.text(
                     (x, y),
                     ch,
@@ -462,14 +468,18 @@ class KanjiImageGenerator:
                 x += self._text_w(draw, ch, self.font_compound)
             x += self._s(22)
 
-            morae = split_into_morae(c["reading"])
+            reading = self._truncate_text(
+                c["reading"], self.font_compound, box_x1 - box_pad - x, draw
+            )
+            fits = reading == c["reading"]
+            morae = split_into_morae(reading) if fits else []
             pos, mx = [], x
             for m in morae:
                 mw = self._text_w(draw, m, self.font_compound)
                 pos.append((mx, mw))
                 mx += mw
-            draw.text((x, y), c["reading"], font=self.font_compound, fill=READING_COLOR)
-            x = mx
+            draw.text((x, y), reading, font=self.font_compound, fill=READING_COLOR)
+            x = x + self._text_w(draw, reading, self.font_compound)
 
             accents = [v.strip() for v in (c.get("pitch_accent") or "").split(",")]
             accents = [v for v in accents if v.isdecimal()]
