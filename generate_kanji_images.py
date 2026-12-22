@@ -77,11 +77,11 @@ BASE_IMAGE_HEIGHT = 1080
 BACKGROUND_COLOR = (0, 0, 0, 255)
 TEXT_COLOR = (255, 255, 255)
 KANJI_COLOR = (255, 255, 255)
-ACCENT_COLOR = (80, 200, 255)  # blue: labels + the studied kanji inside words
+ACCENT_COLOR = (80, 200, 255)  # blue: the studied kanji inside words
 READING_COLOR = (255, 165, 0)  # orange: every reading
 MUTED_COLOR = (150, 150, 150)  # gray: secondary info
-RADICAL_COLOR = (110, 210, 140)  # green: kanji structure (radicals)
-CONFUSABLE_COLOR = (235, 100, 100)  # red: similar-looking kanji
+LABEL_COLOR = (110, 210, 140)  # green: 音 訓 部首 混同 tags (not the blue target kanji)
+ITEM_COLOR = (200, 200, 200)  # light gray: radical / confusable characters
 BOX_FILL_COLOR = (20, 20, 20)
 PILL_COLOR = (40, 40, 40, 255)
 
@@ -367,28 +367,27 @@ class KanjiImageGenerator:
         right_w = W - right_x - self._s(80)
         gap = self._s(26)
 
-        # --- Left: the big kanji, then small gray radicals / confusables ---
+        # --- Left: the big kanji, then small radicals / confusables ---
         kb = draw.textbbox((0, 0), kanji, font=self.font_large)
         glyph_h = kb[3] - kb[1]
         # Offset so the visible glyph (not the font box) starts at `top`.
         draw.text((left_x - kb[0], top - kb[1]), kanji, font=self.font_large, fill=KANJI_COLOR)
         left_y = top + glyph_h + self._s(30)
-        for label, items, color in (
-            ("部首", d["radicals"], RADICAL_COLOR),
-            ("混同", d["confusables"], CONFUSABLE_COLOR),
-        ):
+        for label, items in (("部首", d["radicals"]), ("混同", d["confusables"])):
             if items:
+                draw.text((left_x, left_y), label, font=self.font_label, fill=LABEL_COLOR)
+                label_w = int(self.font_label.getlength(label + "  "))  # advance width, includes the spaces
                 text = self._truncate_text(
-                    label + "  " + " ".join(items),
+                    " ".join(items),
                     self.font_label,
-                    right_x - left_x - self._s(40),
+                    right_x - left_x - self._s(40) - label_w,
                     draw,
                 )
                 draw.text(
-                    (left_x, left_y),
+                    (left_x + label_w, left_y),
                     text,
                     font=self.font_label,
-                    fill=color,
+                    fill=ITEM_COLOR,
                 )
                 left_y += self._s(44)
 
@@ -403,7 +402,7 @@ class KanjiImageGenerator:
         def readings_row(readings, marker, y):
             pad_x, pad_y = self._s(12), self._s(6)
             x = right_x
-            draw.text((x, y + self._s(8)), marker, font=self.font_label, fill=ACCENT_COLOR)
+            draw.text((x, y + self._s(8)), marker, font=self.font_label, fill=LABEL_COLOR)
             x += self._s(52)
             line_start = x
             row_h = self._s(92)
