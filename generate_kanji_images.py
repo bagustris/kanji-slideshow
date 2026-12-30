@@ -12,12 +12,16 @@ kanji,meaning,readings,compounds
 """
 
 import csv
+import glob
 import math
 import os
 import re
+import subprocess
 import sys
 import argparse
 import logging
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -74,7 +78,7 @@ from PIL import Image, ImageDraw, ImageFont
 # Default image configuration (wallpaper baseline)
 BASE_IMAGE_WIDTH = 1920
 BASE_IMAGE_HEIGHT = 1080
-BACKGROUND_COLOR = (0, 0, 0, 255)
+BACKGROUND_COLOR = (0, 0, 0)
 TEXT_COLOR = (255, 255, 255)
 KANJI_COLOR = (255, 255, 255)
 ACCENT_COLOR = (80, 200, 255)  # blue: the studied kanji inside words
@@ -90,6 +94,41 @@ MAX_COMPOUNDS = 3
 
 # Resolve data/output paths against the script so it works from any cwd.
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+KANJI_DIR = os.path.join(BASE_DIR, "vendor/kanji-data/kanji")
+SENTENCE_FILE = os.path.join(BASE_DIR, "vendor/kanji-data/sentences/examples.utf")
+
+# "一杯 (いっぱい·(名)1,(副)0) = a cup of ...": word, reading·accent, meaning.
+# The accent part may hold its own parentheses with a part of speech.
+COMPOUND_RE = re.compile(
+    r"([^\s(\"]+)\s*\"?\(((?:[^()]|\([^()]*\))*)\)\s*=\s*(.+)"
+)
+
+
+def split_outside_parens(text, separator):
+    """Split text on a separator character, except inside parentheses."""
+    parts, depth, cur = [], 0, ""
+    for ch in text:
+        depth += (ch == "(") - (ch == ")" and depth > 0)
+        if ch == separator and depth == 0:
+            parts.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    return [p for p in parts + [cur.strip()] if p]
+
+
+def count_words():
+    """Count how often each word occurs in the example sentences ("B:" lines)."""
+    counts = Counter()
+    if os.path.exists(SENTENCE_FILE):
+        with open(SENTENCE_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("B: "):
+                    # 会う[01], 彼(かれ)[01], 無い{ない}, ...: the word comes first.
+                    counts.update(re.split(r"[(\[{~|]", t)[0] for t in line[3:].split())
+    else:
+        logger.warning(f"No word counts, keeping the CSV order: {SENTENCE_FILE} not found")
+    return counts
 
 
 class KanjiImageGenerator:
@@ -230,30 +269,22 @@ class KanjiImageGenerator:
         # Parse compounds - format: "右腕 (うわん) = right arm; 手腕 (しゅわん) = ability; ..."
         compounds = []
         if compounds_str:
-            # Split by semicolon first
-            compound_parts = [
-                part.strip() for part in compounds_str.split(";") if part.strip()
-            ]
-
-            for compound_part in compound_parts:
-                # Match pattern: "kanji (reading[·accent]) = meaning"
-                match = re.match(
-                    r"([^\s(]+)\s*\(([^)·]+)(?:·([^)]*))?\)\s*=\s*(.+)",
-                    compound_part.strip(),
-                )
+            for compound_part in split_outside_parens(compounds_str, ";"):
+                match = COMPOUND_RE.match(compound_part)
                 if match:
-                    compound_kanji = match.group(1).strip()
+                    compound_kanji = match.group(1)
                     # Skip entries that are just the learned kanji alone
                     if compound_kanji == kanji:
                         continue
+                    reading, _, accent = match.group(2).partition("·")
+                    # Accent numbers only: "(名)1,(副)0" -> "1,0"
+                    accents = re.findall(r"\d+", re.sub(r"\([^()]*\)", "", accent))
                     compounds.append(
                         {
                             "kanji": compound_kanji,
-                            "reading": match.group(2).strip(),
-                            "pitch_accent": match.group(3).strip()
-                            if match.group(3)
-                            else None,
-                            "meaning": match.group(4).strip(),
+                            "reading": reading.strip(),
+                            "pitch_accent": ",".join(accents) or None,
+                            "meaning": match.group(3).strip(),
                         }
                     )
 
@@ -310,16 +341,7 @@ class KanjiImageGenerator:
                     return bare
                 text = bare
 
-        # Split on commas that are not inside parentheses (depth-aware).
-        parts, depth, cur = [], 0, ""
-        for ch in text:
-            depth += (ch == "(") - (ch == ")" and depth > 0)
-            if ch == "," and depth == 0:
-                parts.append(cur.strip())
-                cur = ""
-            else:
-                cur += ch
-        parts = [p for p in parts + [cur.strip()] if p]
+        parts = split_outside_parens(text, ",")
         while len(parts) > 1:
             parts.pop()
             truncated = ", ".join(parts)
@@ -502,14 +524,18 @@ class KanjiImageGenerator:
             y += box_pad // 2
         y += gap
 
-        # --- Example sentence (the "translation" column is the same sentence
-        # with furigana, so it is shown as a reading line, not a translation) ---
+        # --- Example sentence, then the "translation" column if it adds something:
+        # usually it is the same sentence split into words, some with a reading ---
         if self.show_sentence and d["sentence"]:
             s = self._truncate_text(d["sentence"], self.font_compound, right_w, draw)
             draw.text((right_x, y), s, font=self.font_compound, fill=TEXT_COLOR)
             y += self._s(66)
-            if d["translation"]:
-                t = self._truncate_text(d["translation"], self.font_label, right_w, draw)
+            # Drop dictionary ids such as で(#2028980)
+            second = re.sub(r"\(#\d+\)", "", d["translation"])
+            has_reading = re.search(r"\([\u3040-\u30FF]", second)
+            is_english = not re.search(r"[\u3040-\u30FF\u4E00-\u9FFF]", second)
+            if second and (has_reading or is_english):
+                t = self._truncate_text(second, self.font_label, right_w, draw)
                 draw.text((right_x, y), t, font=self.font_label, fill=MUTED_COLOR)
                 y += self._s(44)
 
@@ -547,12 +573,14 @@ class KanjiImageGenerator:
         height = self._render(ImageDraw.Draw(Image.new("RGB", size)), kanji_data, 0)
         top = max(self._s(40), (self.image_height - height) // 2)
 
-        image = Image.new("RGBA", size, BACKGROUND_COLOR)
+        image = Image.new("RGB", size, BACKGROUND_COLOR)
         self._render(ImageDraw.Draw(image), kanji_data, top)
 
+        # Written under another name first, so that stopping halfway keeps the old image.
+        partial = output_path + ".part"
         try:
-            image.save(output_path, "PNG")
-            logger.info(f"✓ Created: {output_path}")
+            image.save(partial, "PNG", compress_level=1)  # fast, slightly larger
+            os.replace(partial, output_path)
             return True
         except Exception as e:
             logger.error(f"✗ Error saving {output_path}: {e}")
@@ -599,12 +627,30 @@ def parse_kanji_csv_file(file_path: str, parser=None) -> list:
     return parsed_kanji
 
 
-def main():
-    """Generate kanji images from one or more CSV files."""
-
-    def _detect_screen_size():
+def _native_modes():
+    """Resolution of each connected display, read from the kernel."""
+    modes = []
+    for status in glob.glob("/sys/class/drm/*/status"):
         try:
-            import tkinter as tk
+            with open(status) as f:
+                connected = f.read().strip() == "connected"
+            with open(os.path.join(os.path.dirname(status), "modes")) as f:
+                mode = re.match(r"(\d+)x(\d+)", f.readline())  # the native one is first
+        except OSError:
+            continue
+        if connected and mode:
+            modes.append(mode.groups())
+    return modes
+
+
+def detect_screen_size():
+    """Return (width, height) of the screen, or None if it cannot be found out."""
+    # Under Wayland, tkinter and xrandr only see Xwayland, which reports a scaled
+    # size (3072x1728 for a 1920x1080 screen at 125%), so ask the display first.
+    modes = _native_modes() if os.environ.get("WAYLAND_DISPLAY") else []
+    if not modes:
+        try:
+            import tkinter as tk  # optional: Ubuntu's python3 needs python3-tk for it
 
             root = tk.Tk()
             root.withdraw()
@@ -613,8 +659,36 @@ def main():
             root.destroy()
             return int(width), int(height)
         except Exception:
-            return None
+            pass
 
+        try:
+            out = subprocess.run(
+                ["xrandr", "--current"], capture_output=True, text=True, timeout=5
+            ).stdout
+            # The mode in use is marked with a star: "   3072x1728     59.94*+"
+            modes = re.findall(r"^\s+(\d+)x(\d+)\s.*\*", out, re.MULTILINE)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    sizes = [(int(w), int(h)) for w, h in modes or _native_modes()]
+    return max(sizes, key=lambda size: size[0] * size[1], default=None)
+
+
+# Each worker process builds its own generator once (fonts cannot be shared).
+_worker_generator = None
+
+
+def _init_worker(options):
+    global _worker_generator
+    logger.setLevel(logging.WARNING)  # the main process already reports the font
+    _worker_generator = KanjiImageGenerator(**options)
+
+
+def _create_image(task):
+    return _worker_generator.create_kanji_image(*task)
+
+
+def main():
+    """Generate kanji images from one or more CSV files; return the exit status."""
     parser = argparse.ArgumentParser(
         description="Generate JLPT kanji wallpaper images from CSV files."
     )
@@ -652,25 +726,32 @@ def main():
         action="store_true",
         help="Also show the example sentence (hidden by default).",
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=os.cpu_count() or 1,
+        help="Number of images to draw at the same time (default: all CPU cores)",
+    )
 
     args = parser.parse_args()
 
     if args.width <= 0 or args.height <= 0:
         parser.error("--width and --height must be positive integers")
+    if args.jobs <= 0:
+        parser.error("--jobs must be a positive integer")
 
     if args.csv:
         input_files = [args.csv]
+        in_vendor = os.path.join(KANJI_DIR, args.csv)
+        if not os.path.exists(args.csv) and os.path.exists(in_vendor):
+            input_files = [in_vendor]  # e.g. just "kanji_n2.csv"
     else:
         input_files = [
-            os.path.join(BASE_DIR, "vendor/kanji-data/kanji/kanji_n1.csv"),
-            os.path.join(BASE_DIR, "vendor/kanji-data/kanji/kanji_n2.csv"),
-            os.path.join(BASE_DIR, "vendor/kanji-data/kanji/kanji_n3.csv"),
-            os.path.join(BASE_DIR, "vendor/kanji-data/kanji/kanji_n4.csv"),
-            os.path.join(BASE_DIR, "vendor/kanji-data/kanji/kanji_n5.csv"),
+            os.path.join(KANJI_DIR, f"kanji_n{level}.csv") for level in range(1, 6)
         ]
 
     if args.screen:
-        detected = _detect_screen_size()
+        detected = detect_screen_size()
         if detected:
             args.width, args.height = detected
             logger.info(f"Using detected screen size: {args.width}x{args.height}")
@@ -679,84 +760,91 @@ def main():
                 f"Could not detect screen size; using {args.width}x{args.height}"
             )
 
-    generator = KanjiImageGenerator(
+    options = dict(
         image_width=args.width,
         image_height=args.height,
         show_pitch_accent=args.pitch_accent,
         show_sentence=args.sentence,
     )
+    generator = KanjiImageGenerator(**options)
 
-    for input_file in input_files:
-        if not os.path.exists(input_file):
-            logger.error(f"Input file not found: {input_file}")
-            if args.csv:
-                return
-            continue
+    created = 0
+    problems = 0
+    word_counts = None
 
-        logger.info(f"\n=== Processing: {input_file} ===")
-
-        # Validate CSV has required columns
-        with open(input_file, "r", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            required_cols = {"kanji", "meaning", "readings", "compounds"}
-            if not required_cols.issubset(reader.fieldnames or []):
-                missing = required_cols - set(reader.fieldnames or [])
-                logger.error(f"Missing required columns in {input_file}: {missing}")
+    with ProcessPoolExecutor(
+        args.jobs, initializer=_init_worker, initargs=(options,)
+    ) as pool:
+        for input_file in input_files:
+            if not os.path.exists(input_file):
+                logger.error(f"Input file not found: {input_file}")
+                problems += 1
                 continue
 
-        logger.info("Parsing kanji CSV data...")
-        kanji_list = parse_kanji_csv_file(input_file, parser=generator)
+            # Validate CSV has required columns
+            with open(input_file, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                required_cols = {"kanji", "meaning", "readings", "compounds"}
+                if not required_cols.issubset(reader.fieldnames or []):
+                    missing = required_cols - set(reader.fieldnames or [])
+                    logger.error(f"Missing required columns in {input_file}: {missing}")
+                    problems += 1
+                    continue
 
-        if not kanji_list:
-            logger.warning("No valid kanji data found in the CSV file.")
-            continue
+            kanji_list = parse_kanji_csv_file(input_file, parser=generator)
 
-        logger.info(f"Found {len(kanji_list)} kanji entries.")
-
-        # Determine output directory and JLPT level from filename
-        # pattern: kanji_xxx.csv -> JLPT-XXX
-        input_basename = os.path.splitext(os.path.basename(input_file))[0]
-
-        if "_" in input_basename:
-            after_first_underscore = input_basename.split("_", 1)[1]
-            suffix = after_first_underscore.upper().replace("_", "-")
-        else:
-            suffix = input_basename.upper()
-
-        output_dir = "JLPT-{}".format(suffix)
-        # Never write through a symlinked output directory (it could point
-        # at files elsewhere that this process is able to overwrite).
-        if os.path.islink(output_dir):
-            logger.error(f"Refusing to write to symlinked directory: {output_dir}")
-            continue
-        os.makedirs(output_dir, exist_ok=True)
-
-        successful = 0
-        failed = 0
-
-        for i, kanji_data in enumerate(kanji_list):
-            file_number = i + 1
-            filename = "JLPT_{}_{:05d}.png".format(suffix, file_number)
-            output_path = os.path.join(output_dir, filename)
-
-            if os.path.islink(output_path):
-                failed += 1
-                logger.error(f"Refusing to overwrite symlink: {output_path}")
+            if not kanji_list:
+                logger.error(f"No valid kanji data found in {input_file}")
+                problems += 1
                 continue
 
-            if generator.create_kanji_image(kanji_data, output_path):
-                successful += 1
+            # Show the most common words first (ties keep the CSV order).
+            if word_counts is None:
+                word_counts = count_words()
+            for kanji_data in kanji_list:
+                kanji_data["compounds"].sort(key=lambda c: -word_counts[c["kanji"]])
+
+            # Determine output directory and JLPT level from filename
+            # pattern: kanji_xxx.csv -> JLPT-XXX
+            input_basename = os.path.splitext(os.path.basename(input_file))[0]
+
+            if "_" in input_basename:
+                after_first_underscore = input_basename.split("_", 1)[1]
+                suffix = after_first_underscore.upper().replace("_", "-")
             else:
-                failed += 1
-                logger.error(
-                    f"Failed to create image for kanji: {kanji_data.get('kanji', 'unknown')}"
-                )
+                suffix = input_basename.upper()
 
-        logger.info(f"\n=== Generation Complete ({input_file}) ===")
-        logger.info(f"✓ Successfully created: {successful} images")
-        logger.info(f"✗ Failed: {failed} images")
-        logger.info(f"📁 Output directory: {output_dir}")
+            output_dir = "JLPT-{}".format(suffix)
+            # Never write through a symlinked output directory (it could point
+            # at files elsewhere that this process is able to overwrite).
+            if os.path.islink(output_dir):
+                logger.error(f"Refusing to write to symlinked directory: {output_dir}")
+                problems += 1
+                continue
+            os.makedirs(output_dir, exist_ok=True)
+
+            tasks = []
+            for i, kanji_data in enumerate(kanji_list):
+                filename = "JLPT_{}_{:05d}.png".format(suffix, i + 1)
+                output_path = os.path.join(output_dir, filename)
+                if os.path.islink(output_path):
+                    logger.error(f"Refusing to overwrite symlink: {output_path}")
+                    problems += 1
+                    continue
+                tasks.append((kanji_data, output_path))
+
+            done = sum(pool.map(_create_image, tasks, chunksize=8))
+            created += done
+            problems += len(tasks) - done
+            logger.info(f"✓ {output_dir}: {done} of {len(kanji_list)} images")
+
+    if not created:
+        logger.error(
+            "No images were generated. The kanji lists are in a git submodule; "
+            "if they are missing, run: git submodule update --init"
+        )
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
