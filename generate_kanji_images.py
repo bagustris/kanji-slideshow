@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import argparse
 import logging
 from collections import Counter
@@ -576,11 +577,12 @@ class KanjiImageGenerator:
         image = Image.new("RGB", size, BACKGROUND_COLOR)
         self._render(ImageDraw.Draw(image), kanji_data, top)
 
-        # Written under another name first, so that stopping halfway keeps the old image.
-        partial = output_path + ".part"
+        # Written in a new folder first, so that stopping halfway keeps the old image.
         try:
-            image.save(partial, "PNG", compress_level=1)  # fast, slightly larger
-            os.replace(partial, output_path)
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(output_path)) as folder:
+                partial = os.path.join(folder, "image.png")
+                image.save(partial, "PNG", compress_level=1)  # fast, slightly larger
+                os.replace(partial, output_path)
             return True
         except Exception as e:
             logger.error(f"✗ Error saving {output_path}: {e}")
